@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
+import fcntl
+import logging
 import socket
 import struct
+import time
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 from ..exceptions import (
     AdapterAccessError,
@@ -16,6 +22,103 @@ _HCI_COMMAND: int = 0x01
 _HCI_EVENT: int = 0x04
 _HCI_EVENT_CMD_COMPLETE: int = 0x0E
 HCI_OPCODE_RESET: int = 0x0C03
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+_LOGGER = logging.getLogger(__name__)
+
+# Exclusive ("user channel") access to an adapter — see exclusive_adapter().
+_HCI_CHANNEL_USER: int = 1
+_HCIDEVUP: int = 0x400448C9
+_HCIDEVDOWN: int = 0x400448CA
+_EXCLUSIVE_SOCKETS: dict[int, socket.socket] = {}
+
+
+class _SharedHciSocket:
+    """Socket proxy handed out by open_hci_socket() while an adapter is held exclusively.
+
+    Strategies open and close sockets freely; while the adapter is held, they all
+    talk through the single user-channel socket, which must stay open.
+    """
+
+    def __init__(self, sock: socket.socket, timeout: float) -> None:
+        self._sock = sock
+        sock.settimeout(timeout)
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._sock, name)
+
+    def close(self) -> None:
+        """Do nothing: the shared socket is closed by exclusive_adapter()."""
+
+    def __enter__(self) -> _SharedHciSocket:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def _hci_dev_ioctl(request: int, dev_index: int) -> None:
+    ctl = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+    try:
+        fcntl.ioctl(ctl.fileno(), request, dev_index)
+    except OSError as err:
+        # EALREADY (114): adapter already in the requested state.
+        if err.errno != 114:  # noqa: PLR2004
+            raise
+    finally:
+        ctl.close()
+
+
+@contextmanager
+def exclusive_adapter(dev_index: int) -> Iterator[None]:
+    """Hold the adapter through an HCI user channel, keeping the kernel host stack off it.
+
+    While held, the Linux Bluetooth stack does not process events from the
+    adapter: no automatic Read Remote Features, Remote Name Request or L2CAP
+    Information Request is sent to the console after Connection Complete. Every
+    socket returned by :func:`open_hci_socket` for this adapter is the shared
+    user-channel socket.
+
+    The adapter is brought down for the duration (other connections on it are
+    dropped) and brought back up afterwards.
+
+    Raises:
+        AdapterAccessError: If the adapter cannot be taken over.
+
+    """
+    try:
+        _hci_dev_ioctl(_HCIDEVDOWN, dev_index)
+    except OSError as err:
+        raise AdapterAccessError(f"Failed to bring hci{dev_index} down: {err}") from err
+
+    sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+    # Python's bind() only accepts (dev,) for BTPROTO_HCI, so bind the
+    # struct sockaddr_hci {family, dev, channel} through libc.
+    addr = struct.pack("<HHH", socket.AF_BLUETOOTH, dev_index, _HCI_CHANNEL_USER)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.bind(sock.fileno(), ctypes.c_char_p(addr), len(addr)) != 0:
+        errno = ctypes.get_errno()
+        sock.close()
+        _hci_dev_ioctl(_HCIDEVUP, dev_index)
+        raise AdapterAccessError(
+            f"Failed to open HCI user channel on hci{dev_index}: errno {errno}"
+        )
+
+    _EXCLUSIVE_SOCKETS[dev_index] = sock
+    _LOGGER.debug("hci%d: adapter held exclusively (HCI user channel)", dev_index)
+    try:
+        yield
+    finally:
+        _EXCLUSIVE_SOCKETS.pop(dev_index, None)
+        sock.close()
+        time.sleep(0.2)
+        try:
+            _hci_dev_ioctl(_HCIDEVUP, dev_index)
+        except OSError:
+            _LOGGER.warning("hci%d: failed to bring adapter back up", dev_index)
+        _LOGGER.debug("hci%d: adapter released to the kernel", dev_index)
 
 
 def open_hci_socket(dev_index: int, timeout: float) -> socket.socket:
@@ -34,6 +137,10 @@ def open_hci_socket(dev_index: int, timeout: float) -> socket.socket:
         AdapterAccessError: If the socket cannot be created or bound.
 
     """
+    shared = _EXCLUSIVE_SOCKETS.get(dev_index)
+    if shared is not None:
+        return _SharedHciSocket(shared, timeout)  # type: ignore[return-value]
+
     af_bluetooth = getattr(socket, "AF_BLUETOOTH", None)
     proto_hci = getattr(socket, "BTPROTO_HCI", None)
 

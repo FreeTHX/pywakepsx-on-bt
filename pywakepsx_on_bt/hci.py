@@ -16,8 +16,13 @@ _CC_ALLOW_ROLE_SWITCH: int = 0x01
 
 HCI_EVENT_PACKET = 0x04
 HCI_EVENT_CONNECTION_COMPLETE = 0x03
+HCI_EVENT_DISCONNECTION_COMPLETE = 0x05
 HCI_EVENT_COMMAND_STATUS = 0x0F
 HCI_OPCODE_CREATE_CONNECTION = 0x0405
+HCI_OPCODE_DISCONNECT = 0x0406
+
+# Reason sent with HCI Disconnect: "Remote User Terminated Connection".
+HCI_DISCONNECT_REASON_USER_TERMINATED: int = 0x13
 
 CONNECTION_STATUS_TEXT: dict[int, str] = {
     0x00: "Success",
@@ -75,12 +80,41 @@ def build_create_connection_packet(psx_mac: str) -> bytes:
     )
 
 
+def build_disconnect_packet(
+    handle: int, reason: int = HCI_DISCONNECT_REASON_USER_TERMINATED
+) -> bytes:
+    """Build a raw HCI Disconnect packet (vol. 4, part E, §7.1.6).
+
+    Args:
+        handle: ACL connection handle returned in the Connection Complete event.
+        reason: Disconnect reason sent to the remote device.
+
+    Returns:
+        Raw HCI command packet bytes.
+
+    """
+    return struct.pack(
+        "<BHBHB", _HCI_CMD, HCI_OPCODE_DISCONNECT, 3, handle & 0x0FFF, reason
+    )
+
+
+def connection_handle(event: HciEvent) -> int | None:
+    """Return the ACL handle carried by a Connection/Disconnection Complete event."""
+    if event.event_code in (
+        HCI_EVENT_CONNECTION_COMPLETE,
+        HCI_EVENT_DISCONNECTION_COMPLETE,
+    ) and len(event.raw) >= 6:
+        return struct.unpack_from("<H", event.raw, 4)[0] & 0x0FFF
+    return None
+
+
 def parse_hci_event(raw: bytes) -> HciEvent | None:
     """Parse a raw HCI event packet into an :class:`HciEvent`.
 
-    Handles two event codes relevant to a wake sequence:
+    Handles the event codes relevant to a wake sequence:
 
     - ``0x03`` Connection Complete: returned when the page attempt finishes.
+    - ``0x05`` Disconnection Complete: returned when the ACL link is closed.
     - ``0x0F`` Command Status: returned only when the opcode matches
       :data:`HCI_OPCODE_CREATE_CONNECTION` (immediate rejection by the
       controller).
@@ -102,6 +136,10 @@ def parse_hci_event(raw: bytes) -> HciEvent | None:
 
     # Connection Complete Event.
     if event_code == HCI_EVENT_CONNECTION_COMPLETE and len(raw) >= 14:
+        return HciEvent(event_code=event_code, status=raw[3], raw=raw)
+
+    # Disconnection Complete Event: status, handle (2), reason.
+    if event_code == HCI_EVENT_DISCONNECTION_COMPLETE and len(raw) >= 7:
         return HciEvent(event_code=event_code, status=raw[3], raw=raw)
 
     # Command Status Event: status at byte 3, opcode at bytes 5-6.

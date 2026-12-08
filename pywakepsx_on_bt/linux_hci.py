@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import platform
 import re
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -14,22 +15,31 @@ from .exceptions import (
 )
 from .hci import (
     HCI_EVENT_COMMAND_STATUS,
+    HCI_EVENT_CONNECTION_COMPLETE,
+    HCI_EVENT_DISCONNECTION_COMPLETE,
     HCI_SUCCESS_CODES,
     HCI_TIMEOUT_CODES,
+    HciEvent,
     build_create_connection_packet,
+    build_disconnect_packet,
+    connection_handle,
     parse_hci_event,
     status_text,
 )
 from .mac import normalize_mac
 from .spoof import SpoofStrategy, normalize_spoof_strategy
-from .strategies._hci_io import open_hci_socket, read_bd_addr
+from .strategies._hci_io import exclusive_adapter, open_hci_socket, read_bd_addr
 
 if TYPE_CHECKING:
+    import socket
     from collections.abc import Callable
 
 _LOGGER = logging.getLogger(__name__)
 
 _ADAPTER_PATTERN = re.compile(r"^hci(\d+)$")
+
+# How long to wait for the console to acknowledge our HCI Disconnect.
+_DISCONNECT_TIMEOUT: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,34 @@ def _parse_adapter_index(adapter: str) -> int:
     return int(match.group(1))
 
 
+def _disconnect_gracefully(
+    sock: socket.socket, dev_index: int, connect_event: HciEvent
+) -> None:
+    """Send HCI Disconnect for the wake link and wait for Disconnection Complete."""
+    handle = connection_handle(connect_event)
+    if handle is None:
+        return
+    _LOGGER.debug("hci%d: disconnecting wake link (handle 0x%03X)", dev_index, handle)
+    try:
+        sock.send(build_disconnect_packet(handle))
+        deadline = time.monotonic() + _DISCONNECT_TIMEOUT
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.05, deadline - time.monotonic()))
+            parsed = parse_hci_event(sock.recv(1024))
+            if (
+                parsed is not None
+                and parsed.event_code == HCI_EVENT_DISCONNECTION_COMPLETE
+                and connection_handle(parsed) == handle
+            ):
+                _LOGGER.debug(
+                    "hci%d: wake link closed (status=0x%02X)", dev_index, parsed.status
+                )
+                return
+        _LOGGER.debug("hci%d: no Disconnection Complete before timeout", dev_index)
+    except (OSError, TimeoutError):
+        _LOGGER.debug("hci%d: graceful disconnect failed", dev_index, exc_info=True)
+
+
 def wake_psx_linux(
     dsx_mac: str,
     psx_mac: str,
@@ -68,6 +106,7 @@ def wake_psx_linux(
     adapter: str = "hci0",
     timeout: float = 6.0,
     spoof_strategy: SpoofStrategy | Callable[[int, str], None] | None = None,
+    exclusive: bool = False,
 ) -> WakeResult:
     """Wake a PlayStation using Linux raw HCI commands.
 
@@ -77,6 +116,12 @@ def wake_psx_linux(
         adapter: Bluetooth adapter name (e.g., hci0).
         timeout: Maximum time in seconds to wait for HCI status event.
         spoof_strategy: Adapter-specific spoof callback that applies dsx_mac.
+        exclusive: Hold the adapter through an HCI user channel for the whole
+            spoof → connect → disconnect → restore sequence, so the kernel does
+            not talk to the console under the spoofed identity. Recommended when
+            the paired controller cannot reconnect after a wake. The adapter is
+            briefly brought down (other links on it are dropped). Not usable with
+            strategies that re-enumerate the USB device (CSR cold reset).
 
     Returns:
         WakeResult describing the backend outcome.
@@ -103,6 +148,29 @@ def wake_psx_linux(
     original_mac = read_bd_addr(dev_index)
     _LOGGER.debug("hci%d: BD_ADDR before spoof: %s", dev_index, original_mac)
 
+    if exclusive:
+        with exclusive_adapter(dev_index):
+            return _wake_and_restore(
+                dev_index, adapter, normalized_dsx, normalized_psx,
+                original_mac, command_packet, strategy, timeout,
+            )
+    return _wake_and_restore(
+        dev_index, adapter, normalized_dsx, normalized_psx,
+        original_mac, command_packet, strategy, timeout,
+    )
+
+
+def _wake_and_restore(  # noqa: PLR0913
+    dev_index: int,
+    adapter: str,
+    normalized_dsx: str,
+    normalized_psx: str,
+    original_mac: str,
+    command_packet: bytes,
+    strategy: SpoofStrategy,
+    timeout: float,
+) -> WakeResult:
+    """Spoof, page the console, close the link, then restore the BD_ADDR."""
     # Not thread-safe for concurrent calls on the same adapter — the config flow
     # prevents two entries sharing an adapter, so this is not a concern in practice.
     spoof_applied = False
@@ -142,13 +210,24 @@ def wake_psx_linux(
                     )
                     continue
 
-                # Connection Complete (0x03): page finished — safe to restore
+                if parsed.event_code != HCI_EVENT_CONNECTION_COMPLETE:
+                    continue
+
+                # Connection Complete (0x03): page finished.
                 _LOGGER.debug(
                     "hci%d: Connection Complete — event=0x%02X status=0x%02X",
                     dev_index,
                     parsed.event_code,
                     parsed.status,
                 )
+                if parsed.status == 0x00:
+                    # The console is awake. Close the ACL link gracefully *before*
+                    # the BD_ADDR is restored: restoring resets the controller,
+                    # which would drop the link without telling the console and
+                    # leave its Bluetooth stack waiting for a device that is gone
+                    # (paired controller/remote then refuses to reconnect until
+                    # the console is power-cycled).
+                    _disconnect_gracefully(sock, dev_index, parsed)
                 return WakeResult(
                     adapter=adapter,
                     status_code=parsed.status,
