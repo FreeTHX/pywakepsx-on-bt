@@ -49,6 +49,7 @@ def wake_psx(
     timeout: float = 6.0,
     spoof_strategy: SpoofStrategy | Callable[[int, str], None] | None = None,
     backend: WakeBackend | None = None,
+    exclusive: bool = False,
 ) -> WakeResult:
     """Wake a PlayStation by issuing a raw HCI Create Connection command.
 
@@ -59,6 +60,9 @@ def wake_psx(
         timeout: Maximum time in seconds to wait for HCI status event.
         spoof_strategy: Adapter-specific spoof strategy or callback.
         backend: Optional backend implementation. Defaults to Linux raw HCI backend.
+        exclusive: Hold the adapter exclusively (HCI user channel) during the wake,
+            so the kernel does not talk to the console under the spoofed identity.
+            See :func:`wake_psx_linux`.
 
     Returns:
         WakeResult from the selected backend.
@@ -73,10 +77,12 @@ def wake_psx(
 
     """
     selected_backend = backend or wake_psx_linux
+    extra: dict[str, bool] = {"exclusive": True} if exclusive else {}
     return selected_backend(
         dsx_mac=dsx_mac,
         psx_mac=psx_mac,
         adapter=adapter,
         timeout=timeout,
         spoof_strategy=spoof_strategy,
+        **extra,
     )

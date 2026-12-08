@@ -29,8 +29,19 @@ The full sequence is:
 2. [HCI] Spoof the host Bluetooth adapter's BD_ADDR to match the controller's
 3. [HCI] Send HCI Create Connection targeting the console's BD_ADDR
 4. [HCI] Wait for Connection Complete or Command Status event
-5. [HCI] Restore the adapter's original BD_ADDR
+5. [HCI] Close the wake link gracefully (HCI Disconnect → Disconnection Complete)
+6. [HCI] Restore the adapter's original BD_ADDR
 ```
+
+Step 5 matters: restoring the BD_ADDR resets the controller, and dropping the link that way leaves
+the console's Bluetooth stack waiting for a device that is gone, so the paired controller cannot
+reconnect until the console is power-cycled.
+
+With `exclusive=True`, steps 2–6 run while the adapter is held through an HCI *user channel*, so the
+Linux Bluetooth stack does not send its automatic post-connection requests (Remote Name Request,
+L2CAP Information Request, …) to the console under the spoofed identity. On a PS5 this was required,
+together with step 5, for the controller to reconnect reliably after a wake. The adapter is brought
+down for about a second (other links on it are dropped) and then brought back up.
 
 Steps 2–5 require a raw HCI socket (`AF_BLUETOOTH / SOCK_RAW / BTPROTO_HCI`) and `CAP_NET_RAW` / `CAP_NET_ADMIN` capabilities (or root). Step 1 only requires USB access to the controller.
 
@@ -113,9 +124,9 @@ print(result.status_text)
 
 Scans USB for all connected supported Sony controllers. Returns a list of dicts, each containing `"dsx_mac"`, `"psx_mac"`, and `"controller_type"`. Returns an empty list if no device is found.
 
-### `wake_psx(dsx_mac, psx_mac, *, adapter, timeout, spoof_strategy, backend) -> WakeResult`
+### `wake_psx(dsx_mac, psx_mac, *, adapter, timeout, spoof_strategy, backend, exclusive=False) -> WakeResult`
 
-High-level wake function. Delegates to `wake_psx_linux` by default. `spoof_strategy` must implement `apply(dev_index: int, dsx_mac: str) -> None`. Pass `backend` to override the default Linux raw-HCI implementation.
+High-level wake function. Delegates to `wake_psx_linux` by default. `spoof_strategy` must implement `apply(dev_index: int, dsx_mac: str) -> None`. Pass `backend` to override the default Linux raw-HCI implementation. Pass `exclusive=True` to hold the adapter through an HCI user channel during the wake (recommended if the controller cannot reconnect after a wake; not usable with strategies that re-enumerate the USB device, such as the CSR cold reset).
 
 ### `detect_strategy(dev_index: int) -> SpoofStrategy`
 
