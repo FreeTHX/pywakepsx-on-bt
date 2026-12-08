@@ -166,8 +166,9 @@ Home Assistant add-ons and containers may need `network_mode: host` and the appr
 | DualShock 4 v2 | PS4 | `0x09CC` |
 | DualSense | PS5 | `0x0CE6` |
 | DualSense Edge | PS5 | `0x0DF2` |
+| PS5 Media Remote | PS5 | — (Bluetooth only, see [below](#ps5-media-remote)) |
 
-All controllers use USB Vendor ID `0x054C` (Sony Corporation).
+All controllers use USB Vendor ID `0x054C` (Sony Corporation). The PS5 Media Remote has no USB port: its address is found with a Bluetooth scan.
 
 ### PS5 Media Remote
 
