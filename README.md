@@ -46,7 +46,7 @@ pip install pywakepsx-on-bt
 
 Before issuing a wake command, you need two MAC addresses:
 
-- **`dsx_mac`** — the BD_ADDR of the PlayStation controller (DualShock 3/4, DualSense)
+- **`dsx_mac`** — the BD_ADDR of the device to impersonate: a PlayStation controller (DualShock 3/4, DualSense) or any other device paired with the console, such as the [PS5 Media Remote](#ps5-media-remote)
 - **`psx_mac`** — the BD_ADDR of the PlayStation console the controller last paired with
 
 Both are stored inside the controller itself. When you connect the controller via USB, it exposes a HID interface over which you can read these addresses using a USB control transfer (`GET_REPORT` request). `pyusb` provides the low-level USB access needed to issue this transfer; the built-in Python `usb` module does not exist on Linux.
@@ -168,6 +168,44 @@ Home Assistant add-ons and containers may need `network_mode: host` and the appr
 | DualSense Edge | PS5 | `0x0DF2` |
 
 All controllers use USB Vendor ID `0x054C` (Sony Corporation).
+
+### PS5 Media Remote
+
+The console wakes up for **any Bluetooth device paired with it**, not only controllers. The official
+**PS5 Media Remote** works as a spoof target too (tested on an original PS5). Pass its address as
+`dsx_mac`; `psx_mac` stays the console address.
+
+Spoofing the remote rather than your controller has a practical benefit: the controller you play with
+is never impersonated, so it is not involved in the wake at all.
+
+The remote has no USB port, so `extract_psx_bt_macs()` cannot read it. Get its address with a
+Bluetooth scan instead:
+
+1. Put the remote in **pairing mode** (see Sony's instructions for the remote).
+2. On the Linux host, scan for it:
+
+   ```console
+   $ bluetoothctl --timeout 30 scan on
+   [NEW] Device 54:B2:03:XX:XX:XX Remote Controller
+   ```
+
+   The remote shows up as **`Remote Controller`** (class of device `0x050c`). Its address is the `dsx_mac` to use.
+3. If the remote no longer works with the console afterwards, pair it again from the PS5
+   (**Settings → Accessories → Media Remote**).
+
+`psx_mac` (the console address) is the same as for a controller. Read it from any controller paired
+with that console over USB ([Step 1](#step-1--extract-mac-addresses-via-usb)).
+
+```python
+from pywakepsx_on_bt import detect_strategy, wake_psx
+
+result = wake_psx(
+    "54:B2:03:XX:XX:XX",   # media remote address (spoof target)
+    "XX:XX:XX:XX:XX:XX",   # console address (from extract_psx_bt_macs())
+    adapter="hci0",
+    spoof_strategy=detect_strategy(0),
+)
+```
 
 ## Supported Bluetooth adapters
 → For compatible Bluetooth adapters (chipsets), see [Supported Chipsets](pywakepsx_on_bt/strategies/README.md#supported-chipsets).
